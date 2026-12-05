@@ -43,6 +43,12 @@ func (s *PCMStreamer) Stream(samples [][2]float64) (n int, ok bool) {
 		if s.rawBytes == nil || s.rawPos >= len(s.rawBytes) {
 			pkt := s.jb.Pop()
 			if pkt == nil {
+				// Explicit silence keeps underruns bounded and prevents stale
+				// audio from being rendered as one accelerated backlog later.
+				for i := filled; i < len(samples); i++ {
+					samples[i] = [2]float64{}
+				}
+				filled = len(samples)
 				break
 			}
 			s.rawBytes = pkt.Data

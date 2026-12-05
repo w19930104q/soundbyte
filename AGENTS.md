@@ -47,6 +47,7 @@ Full detail — component diagram, end-to-end dataflow, ports & adapters map, an
 ## Invariants
 
 - The wire format is a 12-byte header (4B sequence + 8B timestamp) followed by raw PCM. Adding header fields breaks compatibility on both sides.
+- Client underrun recovery must use packet timestamps plus the estimated sender/client clock offset to discard stale backlog after refill and emit silence during the gap; ordinary continuous playback keeps the existing jitter-buffer threshold and packet order.
 - Audio system libraries (PortAudio or platform equivalent) are required only on the client.
 - The compiled binaries live at `./server` and `./client`; never committed.
 

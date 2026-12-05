@@ -115,7 +115,7 @@ graph TD
 
 | Layer | Package | Key Go symbols | Depends on (internal) |
 |---|---|---|---|
-| **Domain (core)** | `internal/domain` | `Packet` (`Encode`/`Decode`), `Buffer` (jitter, `Push`/`Pop`/`Len`), constants `HeaderSize`, `MaxPacketSize`, `SampleRate`, `Channels`, `FrameSizeMs`, `FrameSizeBytes`, `ErrPacketTooShort` | *(nothing)* |
+| **Domain (core)** | `internal/domain` | `Packet` (`Encode`/`Decode`), `Buffer` (jitter, `Push`/`Pop`/`Len`, live underrun recovery), constants `HeaderSize`, `MaxPacketSize`, `SampleRate`, `Channels`, `FrameSizeMs`, `FrameSizeBytes`, `ErrPacketTooShort` | *(nothing)* |
 | **Inbound port** (driving) | `internal/ports/inbound` | `StreamingService` interface — `Stream(ctx) error` | *(nothing)* |
 | **Outbound ports** (driven) | `internal/ports/outbound` | `PCMSource` — `ReadFrame([]byte) error`; `PacketSender` — `Send([]byte) (int, error)`; `PacketReceiver` — `Receive() ([]byte, string, error)` | *(nothing)* |
 | **Application** | `internal/app` | `streamingService` implements `inbound.StreamingService`; `NewStreamingService(PCMSource, PacketSender)` | `domain`, `ports/inbound`, `ports/outbound` |
@@ -201,8 +201,14 @@ librespot / pipe  ──stdin──▶  stdin.Source.ReadFrame (960B)
    inserts it and keeps the slice sorted by `Sequence`.
 6. **Playback.** `Buffer.Pop` returns packets only once at least `minCount`
    (default 20 packets ≈ 100 ms) have accumulated, absorbing jitter and
-   reordering. `PCMStreamer.Stream` converts S16LE bytes to beep's
-   `[2]float64` samples (`/ 32768.0`) and the `speaker` renders them.
+   reordering. Continuous streams keep this normal buffering behaviour. After
+   an underrun, the next refill is checked against packet timestamps, the
+   estimated sender/client clock offset, and the live playback clock: frames
+   older than twice the buffering delay are discarded, then the remaining
+   packets rebuild `minCount` before playback resumes. `PCMStreamer.Stream`
+   converts S16LE bytes to beep's `[2]float64` samples (`/ 32768.0`), writes
+   explicit silence while no packet is available, and the `speaker` renders
+   them.
 
 ### Protocol summary
 

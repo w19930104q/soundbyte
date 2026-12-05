@@ -97,8 +97,12 @@ The server splits incoming PCM into fixed 5ms frames (960 bytes at 48kHz
 stereo 16-bit), wraps each in a 12-byte header (sequence + timestamp), signs
 it if a token is set, and sends it over UDP. The client verifies, decodes,
 and pushes frames into a jitter buffer that reorders by sequence number and
-only starts playback once enough packets have accumulated; `gopxl/beep`
-renders the reassembled PCM to the host's default audio device.
+only starts playback once enough packets have accumulated. If playback
+underruns after a network stall, the client rebuilds the buffer, estimates the
+sender/client clock offset, discards frames older than twice the configured
+buffering delay, and fills the gap with silence so a long live stream resumes
+at the current playback position instead of fast-playing its backlog.
+`gopxl/beep` renders the reassembled PCM to the host's default audio device.
 
 ```
 librespot/pipe → stdin → server (framing, optional HMAC) → UDP → client (verify, jitter buffer) → beep → speakers
