@@ -3,9 +3,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"log"
+	"log/slog"
 	"net"
+	"os"
+	"os/signal"
+	"syscall"
 
 	"soundbyte/internal/adapters/stdin"
 	adaptudp "soundbyte/internal/adapters/udp"
@@ -20,11 +25,16 @@ func main() {
 	token := flag.String("token", "", "Shared secret for HMAC-SHA256 packet authentication (optional)")
 	flag.Parse()
 
+	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
+
 	var authKey []byte
 	if *token != "" {
 		authKey = []byte(*token)
 		log.Println("Packet authentication enabled")
 	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	// Setup input source
 	var (
@@ -39,6 +49,7 @@ func main() {
 			log.Fatalf("Failed to open input: %v", err)
 		}
 	}
+	defer func() { _ = source.Close() }()
 
 	// Setup UDP sender
 	raddr, err := net.ResolveUDPAddr("udp", *targetAddr)
@@ -51,14 +62,26 @@ func main() {
 	}
 	defer func() { _ = conn.Close() }()
 
+	// Unblock a source read or socket write when the process receives a
+	// cancellation signal; Stream still performs its own context checks.
+	go func() {
+		<-ctx.Done()
+		_ = source.Close()
+		_ = conn.Close()
+	}()
+
 	mw := middleware.New("TX")
 	sender := adaptudp.NewSender(conn, authKey)
 	loggingSender := &loggingPacketSender{inner: sender, mw: mw, addr: *targetAddr}
 
-	svc := app.NewStreamingService(source, loggingSender)
+	svc := app.NewStreamingService(source, loggingSender, app.WithLogger(logger))
 
 	log.Printf("Streaming Raw PCM to %s (Expected: S16LE Stereo 48kHz)", *targetAddr)
-	if err := svc.Stream(context.Background()); err != nil {
+	if err := svc.Stream(ctx); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			logger.Info("Streaming stopped", "reason", "context cancelled")
+			return
+		}
 		log.Fatalf("Streaming stopped: %v", err)
 	}
 	log.Println("End of stream")

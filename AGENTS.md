@@ -22,7 +22,7 @@ Hexagonal architecture (ports & adapters). Two entry points: `cmd/server/` and `
 
 - `cmd/server/` — wires stdin/file source + UDP sender → app streaming service.
 - `cmd/client/` — wires UDP receiver → domain jitter buffer → beep audio player.
-- `internal/domain/` — `Packet`, `Buffer`, protocol constants, `Decode`/`Encode`.
+- `internal/domain/` — `Packet`, `Buffer`, `Timeline`, protocol constants, `Decode`/`Encode`.
 - `internal/ports/inbound/` — `StreamingService` interface.
 - `internal/ports/outbound/` — `PCMSource`, `PacketSender`, `PacketReceiver` interfaces.
 - `internal/app/` — `streamingService` (implements `inbound.StreamingService`).
@@ -47,6 +47,7 @@ Full detail — component diagram, end-to-end dataflow, ports & adapters map, an
 ## Invariants
 
 - The wire format is a 12-byte header (4B sequence + 8B timestamp) followed by raw PCM. Adding header fields breaks compatibility on both sides.
+- A failed frame must keep sequence and timestamp identity stable across retry attempts. Timeout-class send failures may retry the same encoded packet with a bounded, context-cancellable wait; after exhaustion the sequence remains an explicit gap and the client inserts one 5 ms silence frame per missing sequence. Do not renumber or rebuild a retried packet.
 - Audio system libraries (PortAudio or platform equivalent) are required only on the client.
 - The compiled binaries live at `./server` and `./client`; never committed.
 

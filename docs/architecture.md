@@ -74,7 +74,7 @@ graph TD
     end
 
     subgraph core["internal/domain (core)"]
-        DOM["Packet · Buffer · constants<br/>Encode / Decode"]
+        DOM["Packet · Buffer · Timeline · constants<br/>Encode / Decode"]
     end
 
     subgraph shared["pkg/ (shared, dependency-free utilities)"]
@@ -115,10 +115,10 @@ graph TD
 
 | Layer | Package | Key Go symbols | Depends on (internal) |
 |---|---|---|---|
-| **Domain (core)** | `internal/domain` | `Packet` (`Encode`/`Decode`), `Buffer` (jitter, `Push`/`Pop`/`Len`), constants `HeaderSize`, `MaxPacketSize`, `SampleRate`, `Channels`, `FrameSizeMs`, `FrameSizeBytes`, `ErrPacketTooShort` | *(nothing)* |
+| **Domain (core)** | `internal/domain` | `Packet` (`Encode`/`Decode`), `Buffer` (ordered jitter, `Push`/`Pop`/`Len`), `Timeline` (sequence-gap/stale/timestamp checks), `SilenceSamplePairs`, constants `HeaderSize`, `MaxPacketSize`, `SampleRate`, `Channels`, `FrameSizeMs`, `FrameSizeBytes`, `ErrPacketTooShort` | *(nothing)* |
 | **Inbound port** (driving) | `internal/ports/inbound` | `StreamingService` interface — `Stream(ctx) error` | *(nothing)* |
 | **Outbound ports** (driven) | `internal/ports/outbound` | `PCMSource` — `ReadFrame([]byte) error`; `PacketSender` — `Send([]byte) (int, error)`; `PacketReceiver` — `Receive() ([]byte, string, error)` | *(nothing)* |
-| **Application** | `internal/app` | `streamingService` implements `inbound.StreamingService`; `NewStreamingService(PCMSource, PacketSender)` | `domain`, `ports/inbound`, `ports/outbound` |
+| **Application** | `internal/app` | `streamingService` implements `inbound.StreamingService`; `NewStreamingService(PCMSource, PacketSender, ...Option)` with logger/retry/clock options | `domain`, `ports/inbound`, `ports/outbound` |
 | **Inbound/driven adapter** | `internal/adapters/stdin` | `Source` implements `outbound.PCMSource`; `NewSource()`, `NewFileSource(path)` | `ports/outbound` |
 | **Driven adapter** | `internal/adapters/udp` | `Sender` implements `outbound.PacketSender`; `Receiver` implements `outbound.PacketReceiver` | `ports/outbound`, `pkg/auth` |
 | **Test support** | `internal/testdoubles` | `FakePCMSource`, `FakePacketSender`, `FakePacketReceiver`, `ServerDeps` | `ports/outbound` |
@@ -174,9 +174,12 @@ librespot / pipe  ──stdin──▶  stdin.Source.ReadFrame (960B)
                                       │
                               domain.Decode → *Packet
                                       ▼
-                        domain.Buffer.Push (reorder by Sequence)
+                        domain.Buffer.Push (ordered insert by Sequence)
                                       ⋮  (holds until ≥ minCount packets)
                         domain.Buffer.Pop  ◀── PCMStreamer.Stream
+                                      │  domain.Timeline.Observe(Packet)
+                                      │  gap → fixed-frame silence pairs
+                                      │  stale/duplicate → discard
                                       │  S16LE bytes → [2]float64 samples
                                       ▼
                         gopxl/beep speaker → host audio device
@@ -185,31 +188,43 @@ librespot / pipe  ──stdin──▶  stdin.Source.ReadFrame (960B)
 1. **Source read.** `app.streamingService.Stream` loops: `source.ReadFrame(pcm)`
    fills a 960-byte buffer via `io.ReadFull`. `io.EOF` ends the stream cleanly;
    `ctx` cancellation aborts it.
-2. **Packetize.** Each frame becomes a `domain.Packet` with a monotonic
-   `Sequence` and a nanosecond `Timestamp`, then `Encode()` produces
+2. **Packetize.** Each source frame becomes one `domain.Packet` with a
+   monotonic `Sequence` and a monotonic nanosecond `Timestamp`, then
+   `Encode()` produces
    `[4B seq big-endian][8B ts big-endian][PCM]`.
-3. **Send.** `udp.Sender.Send` calls `auth.Sign` (appends a 32-byte HMAC-SHA256
-   tag when a token is set; no-op otherwise) and writes the datagram. Encode or
-   send errors are skipped rather than fatal — a dropped frame is better than a
-   stalled stream.
+3. **Send with bounded failure handling.** `udp.Sender.Send` calls
+   `auth.Sign` (appends a 32-byte HMAC-SHA256 tag when a token is set; no-op
+   otherwise) and writes the datagram. Timeout-class send errors retry the
+   same encoded packet once after a short, context-aware delay; retries keep
+   the original sequence and timestamp, so a duplicate is recognizable. If the
+   frame still cannot be sent, the service logs and skips that source frame.
+   Its sequence number is intentionally absent from the wire, making the loss
+   an explicit gap rather than silently renumbering later audio.
 4. **Receive & verify.** `udp.Receiver.Receive` reads one datagram, runs
    `auth.Verify` (strips/validates the HMAC), and returns the payload plus the
-   sender address. Unauthenticated or malformed datagrams are dropped silently
-   in the client's `receiveLoop`. A 500 ms read deadline lets the loop honour
-   context cancellation between blocking reads.
+   sender address. Authentication failures are dropped silently to avoid
+   spoofed-log flooding; decode and non-4-byte-aligned PCM errors are logged.
+   A 500 ms
+   read deadline lets the loop honour context cancellation between blocking
+   reads; shutdown also closes the socket to unblock the read immediately.
 5. **Decode & buffer.** `domain.Decode` rebuilds the `Packet`; `Buffer.Push`
-   inserts it and keeps the slice sorted by `Sequence`.
-6. **Playback.** `Buffer.Pop` returns packets only once at least `minCount`
-   (default 20 packets ≈ 100 ms) have accumulated, absorbing jitter and
-   reordering. `PCMStreamer.Stream` converts S16LE bytes to beep's
-   `[2]float64` samples (`/ 32768.0`) and the `speaker` renders them.
+   inserts it in sequence order with an ordered search.
+6. **Continuity-aware playback.** `Buffer.Pop` releases packets only once at
+   least `minCount` (default 20 packets ≈ 100 ms) have accumulated, absorbing
+   jitter and reordering. `PCMStreamer` asks `domain.Timeline` to compare each
+   popped packet with the playback cursor. A sequence gap adds exactly
+   `gap × FrameSamplePairs` zero-valued stereo pairs (one 5 ms frame per
+   missing sequence), while stale/duplicate packets are discarded. Timestamp
+   regressions are logged as sanity errors; sequence order remains the
+   playback authority. `PCMStreamer.Stream` converts aligned S16LE bytes to
+   beep's `[2]float64` samples (`/ 32768.0`) and the `speaker` renders them.
 
 ### Protocol summary
 
 | Field | Size | Notes |
 |---|---|---|
 | Sequence | 4 B, big-endian | monotonic ordering key |
-| Timestamp | 8 B, big-endian | creation time, ns |
+| Timestamp | 8 B, big-endian | sender wall-clock ns, kept monotonic in sequence order |
 | PCM payload | up to `MaxPacketSize − HeaderSize` | S16LE stereo 48 kHz, typically one 960 B frame |
 | HMAC (optional) | 32 B, appended | present only when `-token` is set on both ends |
 
@@ -231,8 +246,10 @@ out as an invariant in `AGENTS.md`.
 ## Key decisions
 
 - **Raw PCM over UDP, no codec, no ACKs.** Lowest possible latency for a LAN;
-  loss is tolerated because a jitter buffer + monotonic sequence numbers handle
-  reordering and small gaps. No retransmission.
+  loss is tolerated because an ordered jitter buffer, sequence timeline, and
+  fixed-frame silence handle reordering and explicit gaps. The protocol has
+  no ACK or retransmission session; the server's one timeout retry only repeats
+  the same already-encoded datagram attempt before declaring the frame skipped.
 - **Fixed 5 ms / 960 B framing.** Small, uniform frames keep latency low and the
   decode path branchless; the trade-off is packet-rate overhead (~200 pkts/s).
 - **Ports & adapters** so the core (packetization, jitter buffer) is testable

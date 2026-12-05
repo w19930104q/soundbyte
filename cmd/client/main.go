@@ -29,37 +29,138 @@ type PCMStreamer struct {
 
 	rawBytes []byte
 	rawPos   int
+
+	timeline     *domain.Timeline
+	silencePairs int
+	logger       *slog.Logger
 }
 
 // NewPCMStreamer returns a PCMStreamer backed by jb.
-func NewPCMStreamer(jb *domain.Buffer) *PCMStreamer {
-	return &PCMStreamer{jb: jb}
+func NewPCMStreamer(jb *domain.Buffer, loggers ...*slog.Logger) *PCMStreamer {
+	logger := slog.Default()
+	for _, candidate := range loggers {
+		if candidate != nil {
+			logger = candidate
+			break
+		}
+	}
+	return &PCMStreamer{
+		jb:       jb,
+		timeline: domain.NewTimeline(),
+		logger:   logger,
+	}
 }
 
 // Stream fills samples with S16LE stereo audio from the jitter buffer.
 func (s *PCMStreamer) Stream(samples [][2]float64) (n int, ok bool) {
 	filled := 0
 	for filled < len(samples) {
+		if s.silencePairs > 0 {
+			remaining := s.silencePairs
+			if available := len(samples) - filled; remaining > available {
+				remaining = available
+			}
+			for i := 0; i < remaining; i++ {
+				samples[filled+i] = [2]float64{}
+			}
+			filled += remaining
+			s.silencePairs -= remaining
+			continue
+		}
+
 		if s.rawBytes == nil || s.rawPos >= len(s.rawBytes) {
-			pkt := s.jb.Pop()
-			if pkt == nil {
+			if !s.loadNextPacket() {
 				break
 			}
-			s.rawBytes = pkt.Data
-			s.rawPos = 0
+			continue
 		}
-		for s.rawPos+4 <= len(s.rawBytes) && filled < len(samples) {
-			//nolint:gosec // PCM sample bit-pattern reinterpretation, value range bounded by S16LE audio format
-			left := int16(binary.LittleEndian.Uint16(s.rawBytes[s.rawPos : s.rawPos+2]))
-			//nolint:gosec // PCM sample bit-pattern reinterpretation, value range bounded by S16LE audio format
-			right := int16(binary.LittleEndian.Uint16(s.rawBytes[s.rawPos+2 : s.rawPos+4]))
-			samples[filled][0] = float64(left) / 32768.0
-			samples[filled][1] = float64(right) / 32768.0
-			s.rawPos += 4
-			filled++
+
+		if len(s.rawBytes)-s.rawPos < 4 {
+			s.log().Warn("discarding incomplete PCM sample bytes",
+				"remaining_bytes", len(s.rawBytes)-s.rawPos,
+			)
+			s.rawBytes = nil
+			s.rawPos = 0
+			continue
+		}
+
+		//nolint:gosec // PCM sample bit-pattern reinterpretation, value range bounded by S16LE audio format
+		left := int16(binary.LittleEndian.Uint16(s.rawBytes[s.rawPos : s.rawPos+2]))
+		//nolint:gosec // PCM sample bit-pattern reinterpretation, value range bounded by S16LE audio format
+		right := int16(binary.LittleEndian.Uint16(s.rawBytes[s.rawPos+2 : s.rawPos+4]))
+		samples[filled][0] = float64(left) / 32768.0
+		samples[filled][1] = float64(right) / 32768.0
+		s.rawPos += 4
+		filled++
+		if s.rawPos >= len(s.rawBytes) {
+			s.rawBytes = nil
+			s.rawPos = 0
 		}
 	}
 	return filled, true
+}
+
+// loadNextPacket pops and validates the next packet. It returns false only
+// when the jitter buffer has no packet available. Stale and malformed packets
+// are discarded and the caller keeps pulling.
+func (s *PCMStreamer) loadNextPacket() bool {
+	pkt := s.jb.Pop()
+	if pkt == nil {
+		return false
+	}
+
+	if s.timeline == nil {
+		s.timeline = domain.NewTimeline()
+	}
+	logger := s.logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	event := s.timeline.Observe(pkt)
+	if event.Stale {
+		logger.Warn("dropping stale or duplicate audio packet",
+			"seq", pkt.Sequence,
+			"expected_seq", event.ExpectedSequence,
+			"duplicate", event.Duplicate,
+			"timestamp_ns", pkt.Timestamp,
+		)
+		return true
+	}
+	if event.Reset {
+		logger.Info("audio sequence timeline reset",
+			"seq", pkt.Sequence,
+			"timestamp_ns", pkt.Timestamp,
+		)
+	}
+	if event.TimestampRegression {
+		logger.Warn("audio timestamp moved backwards",
+			"seq", pkt.Sequence,
+			"previous_timestamp_ns", event.PreviousTimestamp,
+			"timestamp_ns", pkt.Timestamp,
+			"backward_delta_ns", event.PreviousTimestamp-pkt.Timestamp,
+		)
+	}
+	if event.Gap > 0 {
+		s.silencePairs += domain.SilenceSamplePairs(event.Gap)
+		logger.Warn("audio sequence gap; inserting fixed-frame silence",
+			"expected_seq", event.ExpectedSequence,
+			"received_seq", pkt.Sequence,
+			"missing_frames", event.Gap,
+			"missing_ms", event.Gap*domain.FrameSizeMs,
+			"timestamp_ns", pkt.Timestamp,
+		)
+	}
+	s.rawBytes = pkt.Data
+	s.rawPos = 0
+	return true
+}
+
+func (s *PCMStreamer) log() *slog.Logger {
+	if s.logger != nil {
+		return s.logger
+	}
+	return slog.Default()
 }
 
 // Err returns the streamer's terminal error, if any.
@@ -122,7 +223,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	streamer := NewPCMStreamer(jb)
+	streamer := NewPCMStreamer(jb, logger)
 	speaker.Play(streamer)
 
 	logger.Info("client started, playing raw PCM")
@@ -170,6 +271,13 @@ func receiveLoop(
 		pkt, err := domain.Decode(data)
 		if err != nil {
 			logger.Warn("packet decode error", "err", err)
+			continue
+		}
+		if len(pkt.Data)%domain.BytesPerStereoSample != 0 {
+			logger.Warn("dropping misaligned PCM packet",
+				"seq", pkt.Sequence,
+				"payload_bytes", len(pkt.Data),
+			)
 			continue
 		}
 		jb.Push(pkt)

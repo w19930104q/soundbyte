@@ -95,10 +95,12 @@ for the threat model.
 
 The server splits incoming PCM into fixed 5ms frames (960 bytes at 48kHz
 stereo 16-bit), wraps each in a 12-byte header (sequence + timestamp), signs
-it if a token is set, and sends it over UDP. The client verifies, decodes,
-and pushes frames into a jitter buffer that reorders by sequence number and
-only starts playback once enough packets have accumulated; `gopxl/beep`
-renders the reassembled PCM to the host's default audio device.
+it if a token is set, and sends it over UDP. Timeout-class send failures retry
+the same packet once; persistent failures leave an explicit sequence gap. The
+client verifies, decodes, and pushes frames into an ordered jitter buffer,
+uses the sequence/timestamp timeline to discard stale duplicates and fill
+missing 5 ms frames with silence, and `gopxl/beep` renders the PCM to the
+host's default audio device.
 
 ```
 librespot/pipe → stdin → server (framing, optional HMAC) → UDP → client (verify, jitter buffer) → beep → speakers

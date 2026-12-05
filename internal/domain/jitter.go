@@ -22,14 +22,16 @@ func NewBuffer(minCount int) *Buffer {
 	}
 }
 
-// Push adds a packet to the buffer and keeps packets sorted by sequence number.
+// Push adds a packet to the buffer and inserts it in sequence order.
 func (b *Buffer) Push(p *Packet) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.packets = append(b.packets, p)
-	sort.Slice(b.packets, func(i, j int) bool {
-		return b.packets[i].Sequence < b.packets[j].Sequence
+	index := sort.Search(len(b.packets), func(i int) bool {
+		return b.packets[i].Sequence > p.Sequence
 	})
+	b.packets = append(b.packets, nil)
+	copy(b.packets[index+1:], b.packets[index:])
+	b.packets[index] = p
 }
 
 // Pop returns the next packet if the buffer has at least minCount packets.

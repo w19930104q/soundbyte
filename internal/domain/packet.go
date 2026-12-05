@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"time"
 )
 
 const (
@@ -23,6 +24,12 @@ const (
 	FrameSizeMs = 5
 	// FrameSizeBytes is the number of PCM bytes in one 5ms frame: 48000 * 2ch * 2bytes * 0.005s.
 	FrameSizeBytes = 960
+	// BytesPerStereoSample is the size of one interleaved S16LE stereo sample pair.
+	BytesPerStereoSample = Channels * 2
+	// FrameSamplePairs is the number of stereo sample pairs in one fixed frame.
+	FrameSamplePairs = FrameSizeBytes / BytesPerStereoSample
+	// FrameDuration is the media duration represented by one fixed frame.
+	FrameDuration = FrameSizeMs * time.Millisecond
 )
 
 // ErrPacketTooShort is returned when decoding a packet shorter than HeaderSize.

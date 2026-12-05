@@ -11,14 +11,18 @@ import (
 
 // Source reads raw PCM frames from an io.Reader (stdin or file).
 type Source struct {
-	r *bufio.Reader
+	r      *bufio.Reader
+	closer io.Closer
 }
 
 var _ outbound.PCMSource = (*Source)(nil)
 
 // NewSource creates a PCMSource backed by stdin.
 func NewSource() *Source {
-	return &Source{r: bufio.NewReader(os.Stdin)}
+	return &Source{
+		r:      bufio.NewReader(os.Stdin),
+		closer: os.Stdin,
+	}
 }
 
 // NewFileSource creates a PCMSource backed by the file at path.
@@ -28,11 +32,23 @@ func NewFileSource(path string) (*Source, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Source{r: bufio.NewReader(f)}, nil
+	return &Source{
+		r:      bufio.NewReader(f),
+		closer: f,
+	}, nil
 }
 
 // ReadFrame fills buf with exactly len(buf) bytes of PCM data.
 func (s *Source) ReadFrame(buf []byte) error {
 	_, err := io.ReadFull(s.r, buf)
 	return err
+}
+
+// Close closes the underlying stdin file or named pipe/file. It unblocks a
+// ReadFrame waiting for more PCM when the server is shutting down.
+func (s *Source) Close() error {
+	if s.closer == nil {
+		return nil
+	}
+	return s.closer.Close()
 }
