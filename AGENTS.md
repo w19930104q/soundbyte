@@ -21,8 +21,8 @@ Pre-push: `golangci-lint run ./... && go test -race ./...`
 Hexagonal architecture (ports & adapters). Two entry points: `cmd/server/` and `cmd/client/`.
 
 - `cmd/server/` — wires stdin/file source + UDP sender → app streaming service.
-- `cmd/client/` — wires UDP receiver → domain jitter buffer → beep audio player.
-- `internal/domain/` — `Packet`, `Buffer`, protocol constants, `Decode`/`Encode`.
+- `cmd/client/` — wires UDP receiver → `GenerationDetector` + domain jitter buffer → generation-aware beep audio player.
+- `internal/domain/` — `Packet`, `Buffer`, `GenerationDetector`/`Generation`, protocol constants, `Decode`/`Encode`.
 - `internal/ports/inbound/` — `StreamingService` interface.
 - `internal/ports/outbound/` — `PCMSource`, `PacketSender`, `PacketReceiver` interfaces.
 - `internal/app/` — `streamingService` (implements `inbound.StreamingService`).
@@ -47,6 +47,7 @@ Full detail — component diagram, end-to-end dataflow, ports & adapters map, an
 ## Invariants
 
 - The wire format is a 12-byte header (4B sequence + 8B timestamp) followed by raw PCM. Adding header fields breaks compatibility on both sides.
+- A reconnect is represented by a client-side audio generation, not by a new wire field. The receive loop detects a sender-endpoint change, a sequence restart beyond the reorder window, or an arrival gap of at least `DefaultReconnectIdle` (750 ms); the boundary calls `Buffer.ResetGeneration`, and the generation-aware `PCMStreamer` discards any partially decoded old packet when it observes the new generation before the new packet is played.
 - Audio system libraries (PortAudio or platform equivalent) are required only on the client.
 - The compiled binaries live at `./server` and `./client`; never committed.
 
@@ -54,6 +55,7 @@ Full detail — component diagram, end-to-end dataflow, ports & adapters map, an
 
 - Do not call `gopxl/beep` from the server — server is headless / device-free.
 - Do not introduce per-chunk framing overhead in the protocol — keep raw PCM.
+- Do not let playback consume packets or a partial PCM packet from a previous audio generation after a reconnect boundary.
 - Do not commit binaries (`server`, `client`, `*_unix`).
 - Do not skip race testing for code paths that touch the UDP socket or jitter buffer.
 

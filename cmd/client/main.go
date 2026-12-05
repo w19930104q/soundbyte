@@ -29,20 +29,41 @@ type PCMStreamer struct {
 
 	rawBytes []byte
 	rawPos   int
+
+	mu         sync.Mutex
+	generation domain.Generation
 }
 
 // NewPCMStreamer returns a PCMStreamer backed by jb.
 func NewPCMStreamer(jb *domain.Buffer) *PCMStreamer {
-	return &PCMStreamer{jb: jb}
+	return &PCMStreamer{
+		jb:         jb,
+		generation: jb.Generation(),
+	}
 }
 
 // Stream fills samples with S16LE stereo audio from the jitter buffer.
 func (s *PCMStreamer) Stream(samples [][2]float64) (n int, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if current := s.jb.Generation(); current != s.generation {
+		s.rawBytes = nil
+		s.rawPos = 0
+		s.generation = current
+	}
+
 	filled := 0
 	for filled < len(samples) {
 		if s.rawBytes == nil || s.rawPos >= len(s.rawBytes) {
 			pkt := s.jb.Pop()
 			if pkt == nil {
+				break
+			}
+			if current := s.jb.Generation(); current != s.generation {
+				s.rawBytes = nil
+				s.rawPos = 0
+				s.generation = current
 				break
 			}
 			s.rawBytes = pkt.Data
@@ -59,7 +80,24 @@ func (s *PCMStreamer) Stream(samples [][2]float64) (n int, ok bool) {
 			filled++
 		}
 	}
+	// A live source must keep returning the requested sample count. The
+	// missing interval is silence; returning a short read would let beep's
+	// mixer remove this streamer during a brief underrun or generation gap.
+	if filled < len(samples) {
+		clear(samples[filled:])
+		filled = len(samples)
+	}
 	return filled, true
+}
+
+// ResetGeneration discards any partially decoded packet from an older audio
+// generation and adopts the buffer's new generation.
+func (s *PCMStreamer) ResetGeneration(generation domain.Generation) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rawBytes = nil
+	s.rawPos = 0
+	s.generation = generation
 }
 
 // Err returns the streamer's terminal error, if any.
@@ -147,6 +185,7 @@ func receiveLoop(
 ) {
 	defer wg.Done()
 	mw := middleware.New("RX")
+	generations := domain.NewGenerationTracker()
 	for {
 		if err := ctx.Err(); err != nil {
 			return
@@ -171,6 +210,18 @@ func receiveLoop(
 		if err != nil {
 			logger.Warn("packet decode error", "err", err)
 			continue
+		}
+
+		decision := generations.Observe(pkt, raddr, time.Now())
+		if decision.Changed {
+			nextGeneration := jb.ResetGeneration()
+			logger.Info("starting new audio generation after reconnect",
+				"generation", nextGeneration,
+				"detected_generation", decision.Generation,
+				"reason", decision.Reason,
+				"source", raddr,
+				"sequence", pkt.Sequence,
+			)
 		}
 		jb.Push(pkt)
 	}

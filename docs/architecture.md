@@ -16,8 +16,11 @@ moves **raw PCM audio over UDP** with the thinnest possible protocol:
   The server is headless — it never opens an audio device.
 - A **client** (receiver) listens on a UDP port, verifies each datagram,
   decodes it, feeds it into a **jitter buffer** that reorders by sequence
-  number, and plays the reassembled PCM through the host sound device via
-  [`gopxl/beep`](https://github.com/gopxl/beep).
+  number, tracks reconnect **audio generations**, and plays the reassembled
+  PCM through the host sound device via
+  [`gopxl/beep`](https://github.com/gopxl/beep). A reconnect boundary discards
+  the previous generation's buffered tail and partial streamer packet instead
+  of replaying old audio before the new stream.
 
 The canonical source is **Spotify Connect through
 [`librespot`](https://github.com/librespot-org/librespot)**, whose PCM output is
@@ -74,7 +77,7 @@ graph TD
     end
 
     subgraph core["internal/domain (core)"]
-        DOM["Packet · Buffer · constants<br/>Encode / Decode"]
+        DOM["Packet · Buffer · GenerationDetector<br/>constants · Encode / Decode"]
     end
 
     subgraph shared["pkg/ (shared, dependency-free utilities)"]
@@ -115,7 +118,7 @@ graph TD
 
 | Layer | Package | Key Go symbols | Depends on (internal) |
 |---|---|---|---|
-| **Domain (core)** | `internal/domain` | `Packet` (`Encode`/`Decode`), `Buffer` (jitter, `Push`/`Pop`/`Len`), constants `HeaderSize`, `MaxPacketSize`, `SampleRate`, `Channels`, `FrameSizeMs`, `FrameSizeBytes`, `ErrPacketTooShort` | *(nothing)* |
+| **Domain (core)** | `internal/domain` | `Packet` (`Encode`/`Decode`), `Buffer` (jitter, `Push`/`Pop`/`Len`/`ResetGeneration`), `Generation`/`GenerationDetector` (reconnect boundary), constants `HeaderSize`, `MaxPacketSize`, `SampleRate`, `Channels`, `FrameSizeMs`, `FrameSizeBytes`, `DefaultSequenceReorderWindow`, `DefaultReconnectIdle`, `ErrPacketTooShort` | *(nothing)* |
 | **Inbound port** (driving) | `internal/ports/inbound` | `StreamingService` interface — `Stream(ctx) error` | *(nothing)* |
 | **Outbound ports** (driven) | `internal/ports/outbound` | `PCMSource` — `ReadFrame([]byte) error`; `PacketSender` — `Send([]byte) (int, error)`; `PacketReceiver` — `Receive() ([]byte, string, error)` | *(nothing)* |
 | **Application** | `internal/app` | `streamingService` implements `inbound.StreamingService`; `NewStreamingService(PCMSource, PacketSender)` | `domain`, `ports/inbound`, `ports/outbound` |
@@ -123,7 +126,7 @@ graph TD
 | **Driven adapter** | `internal/adapters/udp` | `Sender` implements `outbound.PacketSender`; `Receiver` implements `outbound.PacketReceiver` | `ports/outbound`, `pkg/auth` |
 | **Test support** | `internal/testdoubles` | `FakePCMSource`, `FakePacketSender`, `FakePacketReceiver`, `ServerDeps` | `ports/outbound` |
 | **Composition root (server)** | `cmd/server` | `main`, `loggingPacketSender` | `domain`*, `ports/outbound`, `app`, `adapters/stdin`, `adapters/udp`, `pkg/middleware` |
-| **Composition root (client)** | `cmd/client` | `main`, `PCMStreamer`, `receiveLoop` | `domain`, `adapters/udp`, `pkg/middleware` |
+| **Composition root (client)** | `cmd/client` | `main`, `PCMStreamer` (generation-aware), `receiveLoop` (owns `GenerationDetector`) | `domain`, `adapters/udp`, `pkg/middleware` |
 | **Shared utility** | `pkg/auth` | `Sign`, `Verify`, `MACSize`, `ErrInvalidMAC` | *(nothing)* |
 | **Shared utility** | `pkg/middleware` | `Logger`, `New(direction)`, `Log(bytes, addr)` | *(nothing)* |
 
@@ -144,17 +147,17 @@ The **server half is fully layered**: `cmd/server` builds a `stdin.Source` and a
 port. The domain never touches I/O.
 
 The **client half is deliberately *not* routed through `app`**. `cmd/client`
-wires a `udp.Receiver` (an outbound port) directly to a `domain.Buffer` and to a
-`PCMStreamer` (a `beep.Streamer`), and the receive loop lives in
-`cmd/client/main.go`. There is no client-side application service or inbound
-port. This is an accepted deviation, not an accident: the client's job is a thin
-receive-decode-buffer-play loop with no business logic worth extracting, and
-pulling `gopxl/beep` behind a port would add indirection without payback. The
-boundary guard therefore scopes `cmd/client`'s allowed dependencies to
-`domain`, `adapters/udp`, and `pkg/middleware` rather than requiring an app
-layer. If client-side logic grows (e.g. resampling, multi-stream mixing), the
-right move is to introduce a client application service behind an inbound port
-and tighten the rule.
+wires a concrete `udp.Receiver` directly to a `domain.GenerationDetector`, a
+`domain.Buffer`, and a generation-aware `PCMStreamer` (a `beep.Streamer`); the
+receive loop lives in `cmd/client/main.go` and owns the detector. There is no
+client-side application service or inbound port. This is an accepted deviation,
+not an accident: the client's job is a thin receive-decode-generate-buffer-play
+loop with no business logic worth extracting, and pulling `gopxl/beep` behind a
+port would add indirection without payback. The boundary guard therefore scopes
+`cmd/client`'s allowed dependencies to `domain`, `adapters/udp`, and
+`pkg/middleware` rather than requiring an app layer. If client-side logic grows
+(e.g. resampling, multi-stream mixing), the right move is to introduce a client
+application service behind an inbound port and tighten the rule.
 
 ## Data / request flow (end to end)
 
@@ -174,7 +177,11 @@ librespot / pipe  ──stdin──▶  stdin.Source.ReadFrame (960B)
                                       │
                               domain.Decode → *Packet
                                       ▼
-                        domain.Buffer.Push (reorder by Sequence)
+                  domain.GenerationDetector.Observe(seq, source, now)
+                                       │ boundary? Buffer.ResetGeneration
+                                       │ PCMStreamer.ResetGeneration
+                                       ▼
+                        domain.Buffer.Push (current generation, reorder by Sequence)
                                       ⋮  (holds until ≥ minCount packets)
                         domain.Buffer.Pop  ◀── PCMStreamer.Stream
                                       │  S16LE bytes → [2]float64 samples
@@ -197,12 +204,22 @@ librespot / pipe  ──stdin──▶  stdin.Source.ReadFrame (960B)
    sender address. Unauthenticated or malformed datagrams are dropped silently
    in the client's `receiveLoop`. A 500 ms read deadline lets the loop honour
    context cancellation between blocking reads.
-5. **Decode & buffer.** `domain.Decode` rebuilds the `Packet`; `Buffer.Push`
-   inserts it and keeps the slice sorted by `Sequence`.
-6. **Playback.** `Buffer.Pop` returns packets only once at least `minCount`
-   (default 20 packets ≈ 100 ms) have accumulated, absorbing jitter and
-   reordering. `PCMStreamer.Stream` converts S16LE bytes to beep's
-   `[2]float64` samples (`/ 32768.0`) and the `speaker` renders them.
+5. **Decode and classify the generation.** `domain.Decode` rebuilds the
+   `Packet`. `GenerationDetector.Observe` compares the packet sequence, sender
+   endpoint, and arrival time with the current generation. A source-port
+   change, a sequence restart more than the 64-packet reorder window behind the
+   high-water mark, or a gap of at least 750 ms starts a new generation. On a
+   boundary the receive loop calls `Buffer.ResetGeneration` to clear the old
+   queue; `PCMStreamer` observes the new buffer generation on its next pull and
+   discards any half-consumed old packet. The triggering packet is then pushed
+   into the new generation.
+6. **Buffer and playback.** `Buffer.Push` inserts packets and keeps the current
+   generation sorted by `Sequence`. `Buffer.Pop` returns packets only once at
+   least `minCount` (default 20 packets ≈ 100 ms) have accumulated, absorbing
+   jitter and reordering. `PCMStreamer.Stream` converts S16LE bytes to beep's
+   `[2]float64` samples (`/ 32768.0`); an underrun or generation wait fills the
+   requested interval with silence and keeps the streamer attached to the mixer.
+   The `speaker` renders the samples.
 
 ### Protocol summary
 
@@ -215,6 +232,13 @@ librespot / pipe  ──stdin──▶  stdin.Source.ReadFrame (960B)
 
 Adding header fields breaks wire compatibility on both halves — this is called
 out as an invariant in `AGENTS.md`.
+
+The reconnect generation is therefore **client-local state**, not a protocol
+field. It gives the receiver an explicit epoch boundary while preserving the
+existing 12-byte header and interoperability with older servers. A future
+authenticated session ID could make the boundary protocol-explicit, but that
+would require the versioned wire migration described in
+[`docs/plans/2026-05-03-hmac-replay-protection.md`](plans/2026-05-03-hmac-replay-protection.md).
 
 ## External integrations
 
@@ -242,6 +266,11 @@ out as an invariant in `AGENTS.md`.
   datagram and lets the client drop spoofed traffic.
 - **Rate-limited aggregate logging** (`pkg/middleware`) emits one line every 5 s
   instead of per-packet, avoiding stdout flooding at 200 pkts/s.
+- **Client-side audio generations for reconnects.** The existing UDP header
+  has no session/epoch field and changing it would break compatibility, so the
+  client infers a reconnect boundary from endpoint/sequence/arrival signals and
+  resets both the jitter queue and the streamer's partial packet. Continuous
+  single-connection traffic keeps the original ordering and buffering behavior.
 - **Client stays un-layered on purpose** — see the asymmetry note above.
 
 ## Deployment

@@ -96,12 +96,16 @@ for the threat model.
 The server splits incoming PCM into fixed 5ms frames (960 bytes at 48kHz
 stereo 16-bit), wraps each in a 12-byte header (sequence + timestamp), signs
 it if a token is set, and sends it over UDP. The client verifies, decodes,
-and pushes frames into a jitter buffer that reorders by sequence number and
-only starts playback once enough packets have accumulated; `gopxl/beep`
-renders the reassembled PCM to the host's default audio device.
+classifies reconnect audio generations, and pushes the current generation's
+frames into a jitter buffer that reorders by sequence number and only starts
+playback once enough packets have accumulated. A reconnect clears the previous
+generation's buffered tail and any partial packet already held by the
+streamer; `gopxl/beep` renders the reassembled PCM to the host's default audio
+device. The generation boundary is client-local and does not change the wire
+format.
 
 ```
-librespot/pipe → stdin → server (framing, optional HMAC) → UDP → client (verify, jitter buffer) → beep → speakers
+librespot/pipe → stdin → server (framing, optional HMAC) → UDP → client (verify, generation boundary, jitter buffer) → beep → speakers
 ```
 
 The code follows a hexagonal (ports & adapters) layout, enforced in CI by
